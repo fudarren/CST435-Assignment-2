@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.pyc
+*.log
+
+datasets/*.csv
+datasets/*.txt
+datasets/*.json
