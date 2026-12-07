@@ -1,0 +1,4 @@
+# Keep Linux line endings for scripts that run inside the Hadoop containers.
+# Windows (CRLF) endings make Hadoop Streaming fail with "python3\r: not found".
+*.py text eol=lf
+*.sh text eol=lf

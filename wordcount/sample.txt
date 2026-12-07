@@ -1,0 +1,3 @@
+Hello Hadoop! Hello Docker.
+MapReduce splits the work: the Mapper emits (word, 1) and the Reducer sums.
+Don't panic -- it's only WordCount; it's simple, and it's parallel.

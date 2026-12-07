@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<!-- Where HDFS lives: the NameNode runs in the 'master' container. -->
+<configuration>
+  <property><name>fs.defaultFS</name><value>hdfs://master:8020</value></property>
+</configuration>
