@@ -9,3 +9,7 @@ __pycache__/
 datasets/*.csv
 datasets/*.txt
 datasets/*.json
+# generated data and results (the large dataset is 500 MB; GitHub rejects files over 100 MB)
+datasets/*/
+datasets/manifest.json
+results/

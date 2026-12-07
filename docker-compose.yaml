@@ -1,46 +1,33 @@
-# Licensed to the Apache Software Foundation (ASF) under one or more
-# contributor license agreements.  See the NOTICE file distributed with
-# this work for additional information regarding copyright ownership.
-# The ASF licenses this file to You under the Apache License, Version 2.0
-# (the "License"); you may not use this file except in compliance with
-# the License.  You may obtain a copy of the License at
+# CST435 Assignment 2 - Hadoop cluster, "Design B"
 #
-#     http://www.apache.org/licenses/LICENSE-2.0
+#   master   = NameNode + ResourceManager      (exactly 1)
+#   worker   = DataNode + NodeManager           (scale: 1, 2, 4 ...)
 #
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+#   docker compose up -d --build --scale worker=2
+#
+# Adapted from the Apache Hadoop Docker example (Apache License 2.0).
+
+x-hadoop: &hadoop
+  build: .
+  image: cst435-hadoop:latest
+  environment:
+    HADOOP_HEAPSIZE_MAX: 512m      # keep each Hadoop service small on a laptop
 
 services:
-   namenode:
-      build: .
-      hostname: namenode
-      command: ["hdfs", "namenode"]
-      ports:
-        - 9870:9870
-      env_file:
-        - ./config
-      environment:
-          ENSURE_NAMENODE_DIR: "/tmp/hadoop-root/dfs/name"
-   datanode:
-      build: .
-      command: ["hdfs", "datanode"]
-      env_file:
-        - ./config
-   resourcemanager:
-      build: .
-      hostname: resourcemanager
-      command: ["yarn", "resourcemanager"]
-      ports:
-         - 8088:8088
-      env_file:
-        - ./config
-      volumes:
-        - ./test.sh:/opt/test.sh
-   nodemanager:
-      build: .
-      command: ["yarn", "nodemanager"]
-      env_file:
-        - ./config
+  master:
+    <<: *hadoop
+    hostname: master
+    command: ["bash", "/opt/scripts/start-master.sh"]
+    ports:
+      - 9870:9870    # HDFS web UI
+      - 8088:8088    # YARN web UI (running jobs, workers)
+    volumes:
+      - ./wordcount:/opt/wordcount   # Python mapper/reducer + run script
+      - ./datasets:/opt/datasets     # input text made by prepare_dataset.py
+      - ./results:/opt/results       # job output + timings.csv
+
+  worker:
+    <<: *hadoop
+    command: ["bash", "/opt/scripts/start-worker.sh"]
+    depends_on:
+      - master
