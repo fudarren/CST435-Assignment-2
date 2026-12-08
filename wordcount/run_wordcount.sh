@@ -16,7 +16,14 @@ JAR=$(ls /opt/hadoop/share/hadoop/tools/lib/hadoop-streaming-*.jar | head -1)
 
 [ -d "$LOCAL_IN" ] || { echo "No $LOCAL_IN. Run prepare_dataset.py on your computer first."; exit 1; }
 
-WORKERS=$(yarn node -list 2>/dev/null | grep -c RUNNING || true)
+# Wait until the workers have joined (they need ~30-60 s after "docker compose up")
+WANT=$(getent ahostsv4 worker | awk '{print $1}' | sort -u | wc -l)
+for i in $(seq 1 30); do
+  WORKERS=$(yarn node -list 2>/dev/null | grep -c RUNNING || true)
+  [ "$WORKERS" -ge 1 ] && [ "$WORKERS" -ge "$WANT" ] && break
+  echo "== Waiting for workers to join ($WORKERS/$WANT ready)..."
+  sleep 5
+done
 echo "== Workers running: $WORKERS   dataset: $DS   reducers: $REDUCERS"
 
 # Upload the input to HDFS the first time (after 'docker compose down' HDFS is empty)
