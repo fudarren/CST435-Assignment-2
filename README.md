@@ -35,7 +35,8 @@ cluster built with Docker Compose. We compare the run time with 1, 2 and 4 worke
 | `scripts/` | `start-master.sh`, `start-worker.sh` |
 | `wordcount/` | Python mapper/reducer, dataset and validation scripts, `run_wordcount.sh` (Member 2) |
 | `datasets/` | Input text (generated, not committed) |
-| `results/` | Job output and `timings.csv` (generated, not committed) |
+| `benchmarks/` | Automated 1/2/4-worker benchmark, analysis and tests |
+| `results/` | Committed benchmark evidence: raw logs, summaries, graphs and sample output (see `results/README.md`) |
 
 ## Installation
 
@@ -87,7 +88,8 @@ docker compose exec master bash /opt/wordcount/run_wordcount.sh small
 
 The script waits until the workers have joined, uploads the dataset to HDFS
 (first time only), runs the job, prints the time and the top 10 words, saves
-the output in `results\small\`, and adds a line to `results\timings.csv`.
+the output in `results\small\`, and (for manual runs) adds a line to
+`results\timings.csv`.
 An optional 2nd argument sets the number of reducers (default 2), e.g.
 `run_wordcount.sh small 1`.
 
@@ -99,33 +101,37 @@ python wordcount\validate.py hadoop results\small --input datasets\small   # exp
 
 ## 4. Compare 1, 2 and 4 workers (Member 3)
 
-For each worker count, start a fresh cluster, do 1 warm-up run, then run each
-dataset 3 times:
+After preparing the datasets, run the automated strong-scaling benchmark from
+the repository root:
 
 ```powershell
-docker compose down
-docker compose up -d --scale worker=2
-# wait ~30 s, check:  docker compose exec master yarn node -list
-docker compose exec master bash /opt/wordcount/run_wordcount.sh medium   # warm-up, ignore time
-docker compose exec master bash /opt/wordcount/run_wordcount.sh medium
-docker compose exec master bash /opt/wordcount/run_wordcount.sh medium
-docker compose exec master bash /opt/wordcount/run_wordcount.sh medium
+python benchmarks\benchmark.py --dataset-path datasets\medium --workers 1 2 4 --warmups 1 --repetitions 5
 ```
 
-The first run after `docker compose up` is slower (cold start: Java, job files
-and memory are not ready yet), so ignore it and use the average of the next 3.
-Keep the number of reducers the same in every test.
+The harness recreates the cluster for each worker count, verifies YARN and HDFS
+readiness, performs one warm-up and five measured runs, and validates every
+output. It saves append-only raw JSONL in `results\raw\`; failed or unvalidated
+runs are retained but excluded from the calculations. Cluster startup, initial
+input upload, result download, and validation are outside the Hadoop job timer.
+the benchmark cleans up only the Compose cluster it started and refuses to run
+if this project already has containers (including stopped containers).
 
-`docker compose down` clears HDFS, so the input is uploaded again and spread over
-all the current workers. All times are collected in `results\timings.csv`.
+Generate the processed table and figures using the experiment ID printed by
+the benchmark:
 
-All containers share your one computer's CPU and memory, so the speed-up is
-limited by its number of CPU cores. Say this in the report.
+```powershell
+python benchmarks\analyze.py --input results\raw\<experiment-id>.jsonl --dataset medium
+```
+
+The processed table is written under `results\processed\` and the three
+publication figures under `results\graphs\`. Containers share one computer's
+CPU and memory, so this measures single-host worker-container scaling, not
+multiple physical computers. See [benchmarks/README.md](benchmarks/README.md)
+for setup, D: drive install guidance, timing details, and troubleshooting.
 
 ## Results
 
-Baseline with 1 worker, 2 reducers (warm runs). All validated **PASS** against a
-single-process Python count.
+Previously documented baseline with 1 worker and 2 reducers (warm runs):
 
 | Dataset | Total words | Distinct words | Hadoop, 1 worker | Plain Python, 1 process |
 |---|---|---|---|---|
@@ -133,7 +139,15 @@ single-process Python count.
 | medium (100 MB) | 18,540,984 | 51,030 | 90.57 s | 16.95 s |
 | large (500 MB) | 92,736,236 | 51,030 | 189.19 s | 83.31 s |
 
-2-worker and 4-worker results: see `results\timings.csv` (Member 3).
+These values were recorded in earlier project documentation, but their raw
+timing log and datasets are not present in this checkout, so they cannot be
+independently checked or used in the new analysis. Run the benchmark in
+`benchmarks\README.md` to produce auditable 1-, 2-, and 4-worker results.
+
+The completed synthetic 100 MiB experiment, original logs, summary tables,
+and figures are retained under [results/](results/README.md). See
+[the performance analysis](docs/performance-analysis.md) for the final
+comparison and experimental limitations.
 
 ## Stop and resume
 

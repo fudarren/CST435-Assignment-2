@@ -17,13 +17,17 @@ JAR=$(ls /opt/hadoop/share/hadoop/tools/lib/hadoop-streaming-*.jar | head -1)
 [ -d "$LOCAL_IN" ] || { echo "No $LOCAL_IN. Run prepare_dataset.py on your computer first."; exit 1; }
 
 # Wait until the workers have joined (they need ~30-60 s after "docker compose up")
-WANT=$(getent ahostsv4 worker | awk '{print $1}' | sort -u | wc -l)
+WANT=${CST435_EXPECTED_WORKERS:-$(getent ahostsv4 worker | awk '{print $1}' | sort -u | wc -l)}
 for i in $(seq 1 30); do
   WORKERS=$(yarn node -list 2>/dev/null | grep -c RUNNING || true)
   [ "$WORKERS" -ge 1 ] && [ "$WORKERS" -ge "$WANT" ] && break
   echo "== Waiting for workers to join ($WORKERS/$WANT ready)..."
   sleep 5
 done
+if [ -n "${CST435_EXPECTED_WORKERS:-}" ] && [ "$WORKERS" -ne "$WANT" ]; then
+  echo "Expected $WANT running workers, found $WORKERS" >&2
+  exit 1
+fi
 echo "== Workers running: $WORKERS   dataset: $DS   reducers: $REDUCERS"
 
 # Upload the input to HDFS the first time (after 'docker compose down' HDFS is empty)
@@ -35,9 +39,10 @@ fi
 hdfs dfs -rm -r -f -skipTrash "$HDFS_OUT" >/dev/null
 
 echo "== Running MapReduce job"
-START=$(date +%s.%N)
 cd /opt/wordcount
-hadoop jar "$JAR" \
+TIMING_FILE=$(mktemp)
+trap 'rm -f "$TIMING_FILE"' EXIT
+python3 measure_command.py "$TIMING_FILE" hadoop jar "$JAR" \
   -D mapreduce.job.name="wordcount-$DS-${WORKERS}w" \
   -D mapreduce.job.reduces="$REDUCERS" \
   -files mapper.py,reducer.py \
@@ -46,16 +51,23 @@ hadoop jar "$JAR" \
   -reducer "python3 reducer.py" \
   -input "$HDFS_IN" \
   -output "$HDFS_OUT"
-END=$(date +%s.%N)
-SECS=$(python3 -c "print(round($END - $START, 2))")
+SECS=$(cat "$TIMING_FILE")
+rm -f "$TIMING_FILE"
+trap - EXIT
 
 # Copy the result out to the results/ folder on your computer
 rm -rf "/opt/results/$DS"
 hdfs dfs -get "$HDFS_OUT" "/opt/results/$DS"
-[ -f /opt/results/timings.csv ] || echo "time,dataset,workers,reducers,seconds" > /opt/results/timings.csv
-echo "$(date '+%Y-%m-%d %H:%M:%S'),$DS,$WORKERS,$REDUCERS,$SECS" >> /opt/results/timings.csv
+if [ "${CST435_BENCHMARK:-0}" != "1" ]; then
+  [ -f /opt/results/timings.csv ] || echo "time,dataset,workers,reducers,seconds" > /opt/results/timings.csv
+  echo "$(date '+%Y-%m-%d %H:%M:%S'),$DS,$WORKERS,$REDUCERS,$SECS" >> /opt/results/timings.csv
+fi
 
 echo
 echo "== Done in $SECS s with $WORKERS worker(s). Top 10 words:"
 cat /opt/results/$DS/part-* | sort -k2,2nr | head -10
-echo "== Saved to results/$DS and results/timings.csv"
+if [ "${CST435_BENCHMARK:-0}" = "1" ]; then
+  echo "== Saved to results/$DS"
+else
+  echo "== Saved to results/$DS and results/timings.csv"
+fi
