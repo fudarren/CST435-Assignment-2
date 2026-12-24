@@ -1,0 +1,2 @@
+# Create local .env from this example. Change the IP for each VM.
+WORKER_IP=10.42.0.11

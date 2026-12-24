@@ -1,0 +1,47 @@
+# CST435 lab adaptation of the official apache/hadoop docker-hadoop-3.5.0 example.
+# Linux Docker Engine only: network_mode: host makes Hadoop services reachable over GCP private IPs.
+services:
+  namenode:
+    build: .
+    image: cst435-hadoop:3.5.0
+    network_mode: host
+    command: ["hdfs", "namenode"]
+    env_file: [./config.gcp]
+    environment:
+      ENSURE_NAMENODE_DIR: /data/name
+    volumes:
+      - /srv/cst435/name-store:/data
+    restart: unless-stopped
+
+  resourcemanager:
+    image: cst435-hadoop:3.5.0
+    build: .
+    network_mode: host
+    command: ["yarn", "resourcemanager"]
+    env_file: [./config.gcp]
+    restart: unless-stopped
+
+  datanode:
+    image: cst435-hadoop:3.5.0
+    build: .
+    network_mode: host
+    command: ["hdfs", "datanode"]
+    env_file: [./config.gcp]
+    environment:
+      HDFS-SITE.XML_dfs.datanode.hostname: "10.42.0.10"
+    volumes:
+      - /srv/cst435/data-store:/data
+    restart: unless-stopped
+
+  nodemanager:
+    image: cst435-hadoop:3.5.0
+    build: .
+    network_mode: host
+    command: ["yarn", "nodemanager"]
+    env_file: [./config.gcp]
+    environment:
+      YARN-SITE.XML_yarn.nodemanager.hostname: "10.42.0.10"
+      YARN-SITE.XML_yarn.nodemanager.address: "10.42.0.10:45454"
+      YARN-SITE.XML_yarn.nodemanager.localizer.address: "10.42.0.10:8040"
+      YARN-SITE.XML_yarn.nodemanager.webapp.address: "10.42.0.10:8042"
+    restart: unless-stopped

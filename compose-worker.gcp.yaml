@@ -1,0 +1,26 @@
+# Use on worker2, worker3, worker4. Put WORKER_IP in the local .env file.
+services:
+  datanode:
+    build: .
+    image: cst435-hadoop:3.5.0
+    network_mode: host
+    command: ["hdfs", "datanode"]
+    env_file: [./config.gcp]
+    environment:
+      HDFS-SITE.XML_dfs.datanode.hostname: "${WORKER_IP:?Set WORKER_IP in .env}"
+    volumes:
+      - /srv/cst435/data-store:/data
+    restart: unless-stopped
+
+  nodemanager:
+    build: .
+    image: cst435-hadoop:3.5.0
+    network_mode: host
+    command: ["yarn", "nodemanager"]
+    env_file: [./config.gcp]
+    environment:
+      YARN-SITE.XML_yarn.nodemanager.hostname: "${WORKER_IP:?Set WORKER_IP in .env}"
+      YARN-SITE.XML_yarn.nodemanager.address: "${WORKER_IP:?Set WORKER_IP in .env}:45454"
+      YARN-SITE.XML_yarn.nodemanager.localizer.address: "${WORKER_IP:?Set WORKER_IP in .env}:8040"
+      YARN-SITE.XML_yarn.nodemanager.webapp.address: "${WORKER_IP:?Set WORKER_IP in .env}:8042"
+    restart: unless-stopped
