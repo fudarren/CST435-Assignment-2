@@ -7,8 +7,6 @@ services:
     network_mode: host
     command: ["hdfs", "namenode"]
     env_file: [./config.gcp]
-    environment:
-      ENSURE_NAMENODE_DIR: /data/name
     volumes:
       - /srv/cst435/name-store:/data
     restart: unless-stopped
