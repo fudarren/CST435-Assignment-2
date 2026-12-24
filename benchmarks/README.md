@@ -1,5 +1,9 @@
 # Hadoop WordCount performance benchmark
 
+For the four-VM GCP cluster (one master, three workers), follow the
+[GCP guide](../GCP-FOUR-VM-SETUP.md). The instructions below are for local
+single-host testing.
+
 This benchmark measures **strong scaling**: the input dataset, WordCount code,
 two reducers, container image, and host remain fixed while the number of Hadoop
 worker containers changes to 1, 2, and 4. Each worker container runs on the

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run repeatable strong-scaling benchmarks against the Compose Hadoop cluster."""
+"""Run repeatable strong-scaling benchmarks against local Compose or GCP Hadoop."""
 
 import argparse
 import datetime as dt
@@ -12,7 +12,10 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
+from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,8 +50,9 @@ def run_command(command, timeout, *, check=True, env=None):
     return result
 
 
-def compose(*args, timeout, check=True):
-    return run_command(["docker", "compose", *args], timeout, check=check)
+def compose(*args, timeout, check=True, gcp=False):
+    options = ["-f", "compose-master.gcp.yaml"] if gcp else []
+    return run_command(["docker", "compose", *options, *args], timeout, check=check)
 
 
 def find_dataset(path):
@@ -80,10 +84,25 @@ def git_commit():
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def worker_resources():
+def gcp_configuration():
+    return dict(
+        line.split("=", 1)
+        for line in (ROOT / "config.gcp").read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    )
+
+
+def worker_resources(gcp=False):
     import xml.etree.ElementTree as ET
 
     def values(filename):
+        if gcp:
+            prefix = f"{filename.upper()}_"
+            return dict(
+                (key.removeprefix(prefix), value)
+                for key, value in gcp_configuration().items()
+                if key.startswith(prefix)
+            )
         root = ET.parse(ROOT / "conf" / filename).getroot()
         return {
             entry.findtext("name"): entry.findtext("value")
@@ -100,30 +119,40 @@ def worker_resources():
     }
 
 
-def parse_worker_readiness(deadline):
+def parse_worker_readiness(deadline, gcp=False):
     def probe(*args):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise RuntimeError("Readiness deadline reached")
-        return compose("exec", "-T", "master", *args, timeout=min(30, remaining), check=False)
+        return compose(
+            "exec", "-T", "namenode" if gcp else "master", *args,
+            timeout=min(30, remaining), check=False, gcp=gcp,
+        )
 
-    nodes = probe("yarn", "node", "-list")
-    hdfs = probe("hdfs", "dfsadmin", "-report")
+    nodes = probe("yarn", "node", "-list", "-states", "RUNNING")
+    hdfs = probe("hdfs", "dfsadmin", "-report", "-live")
     if nodes.returncode or hdfs.returncode:
         return None, None, (nodes.stderr or hdfs.stderr or "Readiness command failed").strip()
     node_match = re.search(r"Total Nodes:\s*(\d+)", nodes.stdout)
     datanode_match = re.search(r"Live datanodes\s*\((\d+)\)", hdfs.stdout)
     if not node_match or not datanode_match:
         return None, None, f"Could not parse worker readiness:\n{nodes.stdout}\n{hdfs.stdout}"
+    if gcp:
+        master = urlsplit(gcp_configuration()["CORE-SITE.XML_fs.defaultFS"]).hostname
+        live_hosts = re.findall(r"^Name:\s+([^:\s]+):\d+", hdfs.stdout, re.MULTILINE)
+        if len(live_hosts) != int(datanode_match.group(1)):
+            return None, None, f"Could not identify all live DataNodes:\n{hdfs.stdout}"
+        if master in live_hosts:
+            return None, None, f"GCP master {master} is still registered as a live DataNode."
     return int(node_match.group(1)), int(datanode_match.group(1)), None
 
 
-def wait_for_workers(expected, timeout_seconds):
+def wait_for_workers(expected, timeout_seconds, gcp=False):
     deadline = time.monotonic() + timeout_seconds
     last_status = "No readiness response yet"
     while time.monotonic() < deadline:
         try:
-            node_count, datanode_count, error = parse_worker_readiness(deadline)
+            node_count, datanode_count, error = parse_worker_readiness(deadline, gcp)
         except RuntimeError as exc:
             node_count, datanode_count, error = None, None, str(exc)
         if error:
@@ -156,7 +185,7 @@ def sha256_file(path):
 
 
 def base_event(args, dataset, files, commit, docker_memory_bytes, resources, workers):
-    return {
+    event = {
         "timestamp_utc": utc_now(),
         "experiment_id": args.experiment_id,
         "git_commit": commit,
@@ -166,20 +195,22 @@ def base_event(args, dataset, files, commit, docker_memory_bytes, resources, wor
         "dataset_file_count": len(files),
         "dataset_files": [file.name for file in files],
         "workers": workers,
-        "expected_worker_containers": workers,
-        "expected_total_containers": workers + 1,
         "reducers": args.reducers,
         "host_platform": platform.platform(),
         "host_logical_processors": os.cpu_count(),
         "docker_memory_bytes": docker_memory_bytes,
         **resources,
     }
+    if not args.gcp:
+        event.update(expected_worker_containers=workers, expected_total_containers=workers + 1)
+    return event
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-path", type=Path, default=Path("datasets/medium"))
-    parser.add_argument("--workers", type=int, nargs="+", default=[1, 2, 4])
+    parser.add_argument("--workers", type=int, nargs="+", help="Local default: 1 2 4")
+    parser.add_argument("--gcp", action="store_true", help="Use the already running GCP cluster")
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
     parser.add_argument("--reducers", type=int, default=2)
@@ -190,6 +221,10 @@ def main():
     parser.add_argument("--no-build", action="store_true", help="Reuse the existing cst435-hadoop image")
     args = parser.parse_args()
 
+    if args.gcp and (not args.workers or len(args.workers) != 1
+                     or args.workers[0] not in (1, 2, 3)):
+        parser.error("--gcp requires exactly one worker count (1, 2 or 3); scale on the VMs first")
+    args.workers = args.workers or [1, 2, 4]
     if args.repetitions < 1 or args.warmups < 0:
         parser.error("--repetitions must be at least 1 and --warmups cannot be negative")
     if args.reducers < 1 or any(worker < 1 for worker in args.workers):
@@ -201,7 +236,7 @@ def main():
     if args.experiment_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", args.experiment_id):
         parser.error("--experiment-id may contain only letters, numbers, dots, underscores, and hyphens")
     if shutil.which("docker") is None:
-        parser.error("Docker CLI not found. Install/configure Docker Desktop and its WSL 2 backend first.")
+        parser.error("Docker CLI not found. Configure Docker Engine on GCP or Docker Desktop locally.")
 
     dataset, files = find_dataset(args.dataset_path)
     args.experiment_id = args.experiment_id or dt.datetime.now(dt.timezone.utc).strftime(
@@ -217,11 +252,19 @@ def main():
     engine_cpus, memory_bytes = map(int, run_command(
         ["docker", "info", "--format", "{{.NCPU}} {{.MemTotal}}"], args.timeout_seconds
     ).stdout.split())
-    existing = compose(
-        "ps", "--all", "-q",
-        timeout=args.timeout_seconds,
-    )
-    if existing.stdout.strip():
+    cluster = partial(compose, gcp=args.gcp)
+    wordcount_service = "namenode" if args.gcp else "master"
+    job_env = ["-e", "CST435_BENCHMARK=1"]
+    job_results = RESULTS
+    hdfs_root = None
+    if args.gcp:
+        job_results = RESULTS / "gcp" / args.experiment_id
+        if job_results.exists():
+            parser.error(f"Output directory already exists; choose a different --experiment-id: {job_results}")
+        hdfs_root = f"/cst435/benchmarks/{args.experiment_id}-{uuid.uuid4().hex}"
+        job_env += ["-e", f"CST435_HDFS_ROOT={hdfs_root}",
+                    "-e", f"CST435_RESULTS_DIR=/opt/results/gcp/{args.experiment_id}"]
+    elif cluster("ps", "--all", "-q", timeout=args.timeout_seconds).stdout.strip():
         parser.error(
             "This Compose project already has containers (possibly stopped). "
             "Inspect and remove them deliberately before benchmarking; recreating "
@@ -229,7 +272,7 @@ def main():
         )
 
     commit = git_commit()
-    resources = worker_resources()
+    resources = worker_resources(args.gcp)
     common = base_event(args, dataset, files, commit, memory_bytes, resources, 0)
     write_event(output_file, {
         **common,
@@ -238,6 +281,9 @@ def main():
         "docker_compose_version": version.stdout.strip(),
         "docker_logical_processors": engine_cpus,
         "dataset_sha256": {file.name: sha256_file(file) for file in files},
+        "deployment": "gcp" if args.gcp else "local",
+        "gcp_config_sha256": sha256_file(ROOT / "config.gcp") if args.gcp else None,
+        "hdfs_benchmark_root": hdfs_root,
         "worktree_dirty": bool(run_command(["git", "status", "--porcelain"], 15).stdout.strip()),
         "warmups_per_configuration": args.warmups,
         "measured_repetitions_per_configuration": args.repetitions,
@@ -251,11 +297,17 @@ def main():
     overall_failed = False
     try:
         try:
-            if not args.no_build:
-                compose("build", timeout=args.timeout_seconds)
+            if args.gcp:
+                container = cluster("ps", "-q", wordcount_service, timeout=args.timeout_seconds).stdout.strip()
+                if not container:
+                    raise RuntimeError("The GCP NameNode is not running. Start the master Compose services first.")
+                image_command = ["docker", "inspect", "--format", "{{.Image}}", container]
+            else:
+                if not args.no_build:
+                    cluster("build", timeout=args.timeout_seconds)
+                image_command = ["docker", "image", "inspect", "cst435-hadoop:latest", "--format", "{{.Id}}"]
             image = run_command(
-                ["docker", "image", "inspect", "cst435-hadoop:latest", "--format", "{{.Id}}"],
-                args.timeout_seconds,
+                image_command, args.timeout_seconds,
             ).stdout.strip()
             write_event(output_file, {**common, "event": "image", "status": "ready", "image_id": image})
         except (RuntimeError, OSError) as exc:
@@ -266,14 +318,15 @@ def main():
             setup = base_event(args, dataset, files, commit, memory_bytes, resources, workers)
             setup_started = time.monotonic()
             try:
-                cluster_started = True
-                compose(
-                    "up", "-d", "--no-build", "--force-recreate",
-                    "--scale", f"worker={workers}",
-                    timeout=args.timeout_seconds,
-                )
+                if not args.gcp:
+                    cluster_started = True
+                    cluster(
+                        "up", "-d", "--no-build", "--force-recreate",
+                        "--scale", f"worker={workers}",
+                        timeout=args.timeout_seconds,
+                    )
                 yarn_nodes, hdfs_datanodes = wait_for_workers(
-                    workers, args.readiness_timeout
+                    workers, args.readiness_timeout, args.gcp
                 )
                 write_event(output_file, {
                     **setup,
@@ -285,6 +338,7 @@ def main():
                 })
             except (RuntimeError, OSError) as exc:
                 overall_failed = True
+                print(exc, file=sys.stderr)
                 write_event(output_file, {
                     **setup,
                     "event": "configuration",
@@ -306,10 +360,10 @@ def main():
                         "output_validated": False,
                     }
                     try:
-                        result = compose(
-                            "exec", "-T", "-e", "CST435_BENCHMARK=1",
+                        result = cluster(
+                            "exec", "-T", *job_env,
                             "-e", f"CST435_EXPECTED_WORKERS={workers}",
-                            "master", "bash", "/opt/wordcount/run_wordcount.sh",
+                            wordcount_service, "bash", "/opt/wordcount/run_wordcount.sh",
                             dataset.name, str(args.reducers),
                             timeout=args.timeout_seconds,
                             check=False,
@@ -332,7 +386,7 @@ def main():
                                 sys.executable,
                                 str(ROOT / "wordcount" / "validate.py"),
                                 "hadoop",
-                                str(RESULTS / dataset.name),
+                                str(job_results / dataset.name),
                                 "--input",
                                 str(dataset),
                             ],
@@ -350,6 +404,7 @@ def main():
                             raise RuntimeError("Hadoop output did not pass validate.py.")
                         event["status"] = "success"
                     except (RuntimeError, OSError) as exc:
+                        print(exc, file=sys.stderr)
                         event["error"] = str(exc)
                         event["status"] = "failed"
                         overall_failed = True
@@ -378,7 +433,7 @@ def main():
                 })
             if workers != args.workers[-1]:
                 try:
-                    compose("down", timeout=args.timeout_seconds)
+                    cluster("down", timeout=args.timeout_seconds)
                     cluster_started = False
                 except (RuntimeError, OSError) as exc:
                     overall_failed = True
@@ -387,7 +442,7 @@ def main():
     finally:
         if cluster_started:
             try:
-                cleanup = compose(
+                cleanup = cluster(
                     "down", "--remove-orphans",
                     timeout=args.timeout_seconds,
                     check=False,
@@ -420,6 +475,8 @@ def main():
         "raw_results": display_path(output_file),
     })
     print(f"Raw experiment log: {display_path(output_file)}")
+    if hdfs_root:
+        print(f"GCP benchmark HDFS namespace: {hdfs_root}")
     return 1 if overall_failed else 0
 
 

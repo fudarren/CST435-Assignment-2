@@ -1,13 +1,13 @@
-# CST435 Assignment 2 — Four GCP VMs / four Hadoop workers
+# CST435 Assignment 2 — Four GCP VMs / three Hadoop workers
 
 This is a lab setup, not a production/security-hardened Hadoop cluster. It has **not yet been tested on your GCP account**. The Docker Compose YAML has been parsed successfully. Keep Hadoop ports private to the GCP VPC.
 
 ## Architecture
 
-- cst435-master — 10.42.0.10 — Hadoop NameNode, YARN ResourceManager, Worker 1 (DataNode+NodeManager)
-- cst435-worker2 — 10.42.0.11 — Worker 2 (DataNode+NodeManager)
-- cst435-worker3 — 10.42.0.12 — Worker 3 (DataNode+NodeManager)
-- cst435-worker4 — 10.42.0.13 — Worker 4 (DataNode+NodeManager)
+- `cst435-master` (`10.42.0.10`) runs only the HDFS NameNode and YARN ResourceManager.
+- `cst435-worker2` (`10.42.0.11`), `cst435-worker3` (`10.42.0.12`) and
+  `cst435-worker4` (`10.42.0.13`) each run a DataNode and NodeManager.
+  The VM names are unchanged from the earlier deployment.
 - Private custom VPC: cst435-vpc; subnet: cst435-subnet 10.42.0.0/24
 - OS: Ubuntu 24.04 LTS; Docker Engine + Compose; Apache Hadoop 3.5.0
 - Linux Docker `network_mode: host`: no Swarm or overlay network required.
@@ -99,113 +99,134 @@ sudo docker compose version
 
 Docker official source: https://docs.docker.com/engine/install/ubuntu/
 
-## 4. Clone team repo and add deployment files (on each Ubuntu VM)
+## 4. Update the team repository on each Ubuntu VM
 
-Your GitHub team repository needs to contain the original Apache `Dockerfile` and `log4j.properties` from branch `docker-hadoop-3.5.0`, plus the new files included in this pack:
-
-```
-Dockerfile
-log4j.properties
-config.gcp
-compose-master.gcp.yaml
-compose-worker.gcp.yaml
-worker.env.example
-```
-
-Clone the team repository (for a private repository, authenticate using a safe GitHub method such as a read-only deploy key, or securely transfer files; do not put a personal access token in commands saved to Git history):
+Use the existing checkout if the VMs are already provisioned; do not recreate them. If needed, clone the team repository using your normal GitHub authentication:
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/YOUR_REPO.git
-cd YOUR_REPO
+git clone https://github.com/fudarren/CST435-Assignment-2.git
+cd CST435-Assignment-2
 ```
 
-Check files are present: `ls Dockerfile log4j.properties config.gcp compose-*.gcp.yaml`.
+On all four VMs, update to the same merged commit:
 
-On each VM, create a persistent directory. The Apache Hadoop runner user typically has UID 1000 and GID 100; verify `id hadoop` inside the built image if you encounter permissions errors:
+```bash
+git status --short
+git switch main
+git pull --ff-only origin main
+git rev-parse --short HEAD
+```
+
+Preserve any VM-specific edits before pulling. The example uses master IP `10.42.0.10`; if your existing VPC uses a different address, make sure the NameNode and ResourceManager addresses in `config.gcp` match on all four VMs before deployment. Keep Hadoop ports private to the VPC.
+
+On each **worker** VM, make sure its persistent directory exists and is writable by the Hadoop container user. Verify the UID/GID with `id` inside your image if it differs from the example:
 
 ```bash
 sudo mkdir -p /srv/cst435/data-store
-sudo chown -R 1000:100 /srv/cst435/data-store
+sudo chown 1000:100 /srv/cst435/data-store
 ```
 
 On the **master VM only**:
 
 ```bash
 sudo mkdir -p /srv/cst435/name-store
-sudo chown -R 1000:100 /srv/cst435/name-store
+sudo chown 1000:100 /srv/cst435/name-store
+mkdir -p datasets results/gcp
+sudo chown 1000:100 results/gcp
 ```
 
-## 5. Start the master VM services and Worker 1
+## 5. Update the dedicated master
 
-On `cst435-master` in the team repository:
+**Before removing the previous master-side worker**, back up any HDFS data you need while that DataNode is reachable. With replication set to 1, some blocks may exist only on that DataNode. Do not delete the old `/srv/cst435/data-store` or the NameNode store. For an existing cluster, use the same Compose project name and checkout as before; inspect the containers before removing orphans.
+
+On `cst435-master`:
 
 ```bash
 sudo docker compose -f compose-master.gcp.yaml config
 sudo docker compose -f compose-master.gcp.yaml build
-sudo docker compose -f compose-master.gcp.yaml up -d
+sudo docker compose -f compose-master.gcp.yaml up -d --remove-orphans
 sudo docker compose -f compose-master.gcp.yaml ps
-sudo docker compose -f compose-master.gcp.yaml exec namenode hdfs dfsadmin -report
-sudo docker compose -f compose-master.gcp.yaml exec resourcemanager yarn node -list
+sudo docker compose -f compose-master.gcp.yaml exec -T namenode hdfs getconf -confKey fs.defaultFS
 ```
 
-Expected when startup has completed: `Live datanodes (1)` and `Total Nodes:1`. The image's startup script formats a new NameNode only when `/data/name` is absent. Do not delete `/srv/cst435/name-store` or reformat the NameNode after DataNodes are joined; it changes the cluster identity.
+Expect only `namenode` and `resourcemanager` in this project, and the correct private HDFS URL. The runner is configured to initialize a new NameNode using `/data/name`. Do not reformat an existing NameNode; it changes the cluster identity. If the NameNode is stuck in safe mode after migrating and reports missing blocks, resolve the old HDFS data first; do not force safe mode off to hide the problem.
 
-## 6. Start Workers 2, 3, 4
+## 6. Prepare the worker VMs and start the baseline worker
 
+Set `WORKER_IP` in each worker's own `.env` before running Compose (for the
+example network: `10.42.0.11` on worker2, `10.42.0.12` on worker3, and
+`10.42.0.13` on worker4). Preserve any existing `.env` settings.
 On each worker VM, from its team repository directory:
 
 ```bash
-# On worker2:
-printf 'WORKER_IP=10.42.0.11\n' > .env
-# On worker3, use 10.42.0.12; on worker4, use 10.42.0.13.
-
 sudo docker compose -f compose-worker.gcp.yaml config
 sudo docker compose -f compose-worker.gcp.yaml build
-sudo docker compose -f compose-worker.gcp.yaml up -d
-sudo docker compose -f compose-worker.gcp.yaml ps
 ```
 
-Each worker runs a DataNode and NodeManager on the same GCP VM host network, using the private VM IP. Check each VM's `.env` before starting: all WORKER_IP values must be unique.
-
-On the master, re-run the reports. Target: `Live datanodes (4)` and `Total Nodes:4`.
-
-Inspect errors with:
+For the one-worker baseline, run the following **only on worker2**. Stop the
+worker Compose services on worker3 and worker4 if they were already running.
 
 ```bash
+sudo docker compose -f compose-worker.gcp.yaml up -d
+sudo docker compose -f compose-worker.gcp.yaml ps
 sudo docker compose -f compose-worker.gcp.yaml logs --tail=120 datanode
 sudo docker compose -f compose-worker.gcp.yaml logs --tail=120 nodemanager
 ```
 
-## 7. Hadoop smoke test on master
+## 7. Run a Python Streaming smoke test from the master
 
 ```bash
-sudo docker compose -f compose-master.gcp.yaml exec namenode hdfs dfs -mkdir -p /cst435/input
-printf 'apple banana apple\n' | sudo docker compose -f compose-master.gcp.yaml exec -T namenode hdfs dfs -put - /cst435/input/sample.txt
-sudo docker compose -f compose-master.gcp.yaml exec namenode hadoop jar /opt/hadoop/share/hadoop/mapreduce/hadoop-mapreduce-examples-3.5.0.jar wordcount /cst435/input /cst435/output-smoke-01
-sudo docker compose -f compose-master.gcp.yaml exec namenode hdfs dfs -cat /cst435/output-smoke-01/part-r-00000
+sudo docker compose -f compose-master.gcp.yaml exec -T namenode yarn node -list -states RUNNING
+sudo docker compose -f compose-master.gcp.yaml exec -T namenode hdfs dfsadmin -report -live
+sudo docker compose -f compose-master.gcp.yaml exec -T namenode hdfs dfsadmin -safemode get
+python3 wordcount/prepare_dataset.py --source synthetic --sizes 1MB --names gcp-smoke --parts 2 --out datasets
+sudo python3 benchmarks/benchmark.py --gcp --workers 1 --dataset-path datasets/gcp-smoke \
+  --warmups 0 --repetitions 1 --readiness-timeout 900 \
+  --output-dir results/gcp/raw --experiment-id gcp-smoke-01
 ```
 
-Expected counts: `apple 2` and `banana 1` (tab separated). A reused output directory causes an error; choose a new directory for each run. The tiny sample does not prove all four machines processed work; a larger file with multiple input splits does.
+Expect 1 running NodeManager, 1 live DataNode on worker2 and safe mode off. After a stop, HDFS may count a departed node as live until its heartbeat expires; wait for both reports to agree. If a node fails to register, check its Compose logs, `.env`, private network and any VM-specific config changes. The smoke trial must finish with validated output before taking measurements.
 
-## 8. Compare 1 worker vs 4 workers
+## 8. Benchmark 1, 2 and 3 workers
 
-For a clean comparison, perform one-worker baseline first. Leave master services and Worker 1 running; stop the worker Compose services on worker2/3/4, then confirm `Total Nodes:1` in YARN. Upload input while only Worker 1 is active, so HDFS replication=1 stores input on the master's DataNode. Run multiple timing trials using unique output paths.
-
-Then start the worker services on worker2/3/4 and confirm `Total Nodes:4` and `Live datanodes (4)`. Reuse the **same input files and same program**, with new output paths. Map tasks only run concurrently if there are multiple input splits and adequate YARN resources. Inspect task/node placement in the YARN dashboard/logs.
-
-Example shell measurement on the master (use larger dataset for real benchmarks):
+On the master, generate the dataset once. Keep the master services, Hadoop configuration, dataset, reducer count and image unchanged during the series. Do not run other jobs at the same time.
 
 ```bash
-time sudo docker compose -f compose-master.gcp.yaml exec -T namenode \
-  hadoop jar /opt/hadoop/share/hadoop/mapreduce/hadoop-mapreduce-examples-3.5.0.jar \
-  wordcount /cst435/input /cst435/output-run-001
+python3 wordcount/prepare_dataset.py --source synthetic --sizes 100MB --names medium --parts 8 --out datasets
+series=gcp-medium-01
+# With only worker2 active:
+sudo python3 benchmarks/benchmark.py --gcp --workers 1 --warmups 1 --repetitions 5 \
+  --readiness-timeout 900 --output-dir results/gcp/raw --experiment-id "$series-1w"
+# On worker3, start its worker Compose project, then on the master:
+sudo python3 benchmarks/benchmark.py --gcp --workers 2 --warmups 1 --repetitions 5 \
+  --readiness-timeout 900 --output-dir results/gcp/raw --experiment-id "$series-2w"
+# On worker4, start its worker Compose project, then on the master:
+sudo python3 benchmarks/benchmark.py --gcp --workers 3 --warmups 1 --repetitions 5 \
+  --readiness-timeout 900 --output-dir results/gcp/raw --experiment-id "$series-3w"
 ```
 
-Note that wall-clock time includes startup/scheduling/communication overhead. Record YARN application elapsed time separately. For Python mapper/reducer, use Hadoop Streaming with a Python interpreter installed in the image on all VMs.
+Use `sudo docker compose -f compose-worker.gcp.yaml up -d` on each VM when adding it. Check the hostnames in both cluster reports, not just the counts: at full scale, expect worker2, worker3 and worker4, with no master entry. The benchmark checks the worker counts and rejects a live DataNode at the master IP. It uploads the same bytes to a fresh HDFS namespace at each scale and validates every result against the Python reference. Only the Hadoop job is timed. Raw logs and downloaded outputs are separate from the historical local results. Use a new series ID when repeating. If a trial fails, inspect the JSONL records for the error before rerunning with a new ID; use only the completed runs for the final comparison.
+
+On a machine with the benchmark plotting dependencies installed (on Ubuntu, install them in a Python virtual environment), analyze only the three successful cloud logs:
+
+```bash
+python3 benchmarks/analyze.py --dataset medium --workers 1 2 3 \
+  --input "results/gcp/raw/$series-1w.jsonl" "results/gcp/raw/$series-2w.jsonl" "results/gcp/raw/$series-3w.jsonl" \
+  --output-dir results/gcp/processed --graphs-dir results/gcp/graphs
+```
+
+Check for five valid measured trials at each worker count. Copy the completed
+logs, tables, graphs and selected validated output back into the team checkout
+and commit them under `results/gcp/`. Update the report and demo with the cloud
+numbers. Do not combine them with the existing single-host results.
 
 ## 9. Stopping, restarting and preventing charges
 
 Stop Hadoop gracefully inside VMs as needed: `sudo docker compose -f compose-master.gcp.yaml stop` or `sudo docker compose -f compose-worker.gcp.yaml stop`.
+
+The GCP benchmark leaves its HDFS data in place. If you need to free space,
+use the exact `hdfs_benchmark_root` from that run's JSONL log to remove only
+its benchmark subtree once its evidence is backed up.
 
 From Cloud Shell:
 
@@ -219,11 +240,11 @@ Stopping VMs suspends VM CPU billing but disks and some external IP resources ca
 
 - Cloud Console showing four separate VMs with internal IPs
 - Hostname and `docker compose ps` on each VM
-- `hdfs dfsadmin -report` showing 4 live DataNodes
-- `yarn node -list` showing 4 NodeManagers
+- `hdfs dfsadmin -report -live` showing 3 live DataNodes
+- `yarn node -list -states RUNNING` showing 3 NodeManagers
 - Successful WordCount output and counters
 - YARN job/task assignments demonstrating tasks run on multiple VMs
-- 1-worker vs 4-worker elapsed time table, multiple repetitions and speedup
+- 1/2/3-worker elapsed time table, multiple repetitions, speedup and efficiency
 
 ## Official documentation
 

@@ -10,6 +10,17 @@ import analyze
 
 
 class SummarizeTests(unittest.TestCase):
+    def test_reports_three_worker_speedup_against_one_worker_baseline(self):
+        events = [
+            {"event": "run", "run_type": "measured", "dataset": "medium", "workers": workers,
+             "status": "success", "output_validated": True, "seconds": seconds}
+            for workers, seconds in [(1, 120), (2, 80), (3, 50)]
+        ]
+        rows = analyze.summarize(events, "medium", (1, 2, 3))
+        self.assertEqual([row["workers"] for row in rows], [1, 2, 3])
+        self.assertAlmostEqual(rows[-1]["speedup"], 2.4)
+        self.assertAlmostEqual(rows[-1]["efficiency_percent"], 80)
+
     def test_analysis_rejects_merging_logs_from_different_images(self):
         events = [
             {"event": "experiment", "status": "started", "dataset_sha256": {"part-0": "a"}},
