@@ -40,6 +40,10 @@ cluster built with Docker Compose. We compare the run time with 1, 2 and 4 worke
 
 ## Installation
 
+For the four-VM assignment deployment (one dedicated master and three workers),
+use the [GCP deployment and benchmarking guide](GCP-FOUR-VM-SETUP.md).
+The installation and benchmark commands below are for local single-host testing.
+
 1. Install [Git](https://git-scm.com/downloads/) and check `git --version`.
 2. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/)
    (Windows: Linux containers, WSL 2 backend). Check with `docker info`.

@@ -58,23 +58,25 @@ def verify_comparable_logs(files, dataset):
             start.get("reducers"),
             start.get("docker_logical_processors"),
             start.get("docker_memory_bytes"),
+            start.get("deployment", "local"),
+            start.get("gcp_config_sha256"),
         )
         if not start.get("dataset_sha256") or not image.get("image_id"):
             raise ValueError(f"{path}: cannot verify dataset or image identity across logs.")
         signatures.add(signature)
     if len(signatures) > 1:
-        raise ValueError("Logs differ in dataset, image, source revision, reducer count or Docker resources.")
+        raise ValueError("Logs differ in dataset, image, source revision, reducer count, Docker resources or deployment.")
 
 
-def summarize(events, dataset):
+def summarize(events, dataset, worker_counts=WORKER_COUNTS):
     selected = [
         event for event in events
         if event.get("event") == "run"
         and event.get("run_type") == "measured"
         and event.get("dataset") == dataset
     ]
-    valid = {worker: [] for worker in WORKER_COUNTS}
-    invalid = {worker: 0 for worker in WORKER_COUNTS}
+    valid = {worker: [] for worker in worker_counts}
+    invalid = {worker: 0 for worker in worker_counts}
     for event in selected:
         worker = event.get("workers")
         if worker not in valid:
@@ -91,9 +93,9 @@ def summarize(events, dataset):
         else:
             invalid[worker] += 1
 
-    baseline = statistics.mean(valid[1]) if valid[1] else None
+    baseline = statistics.mean(valid[1]) if valid.get(1) else None
     rows = []
-    for worker in WORKER_COUNTS:
+    for worker in worker_counts:
         samples = valid[worker]
         mean = statistics.mean(samples) if samples else None
         median = statistics.median(samples) if samples else None
@@ -227,10 +229,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, nargs="+", required=True, help="One or more raw JSONL logs")
     parser.add_argument("--dataset", required=True, help="Dataset name to summarize")
+    parser.add_argument("--workers", type=int, nargs="+", default=WORKER_COUNTS,
+                        help="Worker counts to report (default: 1 2 4)")
     parser.add_argument("--output-dir", type=Path, default=Path("results/processed"))
     parser.add_argument("--graphs-dir", type=Path, default=Path("results/graphs"))
     args = parser.parse_args()
 
+    if any(worker < 1 for worker in args.workers) or len(set(args.workers)) != len(args.workers):
+        parser.error("--workers must contain distinct positive counts")
     files = [path if path.is_absolute() else ROOT / path for path in args.input]
     missing = [path for path in files if not path.is_file()]
     if missing:
@@ -242,10 +248,18 @@ def main():
             verify_comparable_logs(files, args.dataset)
         except ValueError as exc:
             parser.error(str(exc))
+    events = read_events(files)
+    unexpected = {
+        event["workers"] for event in events
+        if event.get("event") == "run" and event.get("dataset") == args.dataset
+        and event.get("workers") not in args.workers
+    }
+    if unexpected:
+        parser.error(f"Logs contain worker counts not included in --workers: {unexpected}")
     output_dir = args.output_dir if args.output_dir.is_absolute() else ROOT / args.output_dir
     graphs_dir = args.graphs_dir if args.graphs_dir.is_absolute() else ROOT / args.graphs_dir
     output_dir.mkdir(parents=True, exist_ok=True)
-    rows = summarize(read_events(files), args.dataset)
+    rows = summarize(events, args.dataset, sorted(args.workers))
     csv_path = output_dir / f"summary_{args.dataset}.csv"
     markdown_path = output_dir / f"summary_{args.dataset}.md"
     write_csv(rows, csv_path)
